@@ -3,8 +3,14 @@
 #include "ggml-backend.h"
 #include "llama.h"
 
+// Residency is only visible through the model's tensor buffers, which llama.h
+// does not expose. server.cpp links against the libllama built from this same
+// source tree (the build scripts pin the commit), so the layout matches.
+#include "llama-model.h"
+
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -12,6 +18,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 // Model-local MoE telemetry. The graph already names the selected expert IDs
 // ffn_moe_topk-<layer>; the eval callback reads only those I32 tensors.
@@ -22,6 +33,7 @@ public:
         int rows = 0;
         int cols = 0;
         uint64_t seq = 0;
+        const char * device = "cpu";
         std::string map;
         std::string hits;
         std::string latest;
@@ -54,8 +66,81 @@ public:
         cols = expert_count(model);
         counts.assign(size_t(rows) * size_t(cols), 0);
         latest_by_layer.assign(size_t(rows), {});
+        // A layer's experts share one fused tensor, so residency is known per
+        // layer; every expert of the layer takes that layer's tier.
+        tiers.assign(size_t(rows), 3);
+        for (int layer = 0; layer < rows; ++layer) tiers[size_t(layer)] = layer_tier(model, layer);
+        device = device_kind();
+        if (std::getenv("BS_EXPERTS_DEBUG")) {
+            for (int layer = 0; layer < rows; ++layer) {
+                const llama_layer & l = model->layers[size_t(layer)];
+                const ggml_tensor * t = l.ffn_gate_exps ? l.ffn_gate_exps
+                    : l.ffn_up_exps ? l.ffn_up_exps : l.ffn_down_exps;
+                std::fprintf(stderr, "experts: layer %d tensor %s buffer %s host %d tier %u\n",
+                    layer, t ? t->name : "-",
+                    t && t->buffer ? ggml_backend_buffer_name(t->buffer) : "-",
+                    t && t->buffer ? int(ggml_backend_buffer_is_host(t->buffer)) : -1,
+                    unsigned(tiers[size_t(layer)]));
+            }
+        }
         events.clear();
         seq = 0;
+    }
+
+    // 0 disk, 1 host RAM, 2 device memory, 3 unknown
+    static uint8_t layer_tier(const llama_model * model, int layer) {
+        if (layer < 0 || size_t(layer) >= model->layers.size()) return 3;
+        const llama_layer & l = model->layers[size_t(layer)];
+        const ggml_tensor * tensor = l.ffn_gate_exps ? l.ffn_gate_exps
+            : l.ffn_up_exps ? l.ffn_up_exps : l.ffn_down_exps;
+        if (!tensor || !tensor->buffer) return 3;
+        // The repack buffers run on the CPU but do not report themselves as
+        // host buffers, so match the name as well as the buffer flag.
+        const char * name = ggml_backend_buffer_name(tensor->buffer);
+        const bool cpu_named = name && std::strncmp(name, "CPU", 3) == 0;
+        if (!cpu_named && !ggml_backend_buffer_is_host(tensor->buffer)) return 2;
+        return host_tier(tensor);
+    }
+
+    // A host buffer is either an allocation or a window into the mmap'd file.
+    // mincore() separates the pages already in RAM from those still on disk.
+    static uint8_t host_tier(const ggml_tensor * tensor) {
+#if defined(__unix__) || defined(__APPLE__)
+        if (!tensor->data) return 1;
+        const size_t page = size_t(sysconf(_SC_PAGESIZE));
+        if (page == 0) return 1;
+        const uintptr_t first = uintptr_t(tensor->data) & ~uintptr_t(page - 1);
+        const uintptr_t last = (uintptr_t(tensor->data) + ggml_nbytes(tensor) + page - 1) & ~uintptr_t(page - 1);
+        const size_t len = last - first;
+        if (len == 0) return 1;
+        std::vector<unsigned char> resident((len + page - 1) / page, 0);
+#if defined(__APPLE__)
+        char * vec = reinterpret_cast<char *>(resident.data());
+#else
+        unsigned char * vec = resident.data();
+#endif
+        if (mincore(reinterpret_cast<void *>(first), len, vec) != 0) return 1;
+        size_t in_core = 0;
+        for (unsigned char byte : resident) if (byte & 1) ++in_core;
+        return (in_core * 2 >= resident.size()) ? 1 : 0;
+#else
+        (void) tensor;
+        return 1;
+#endif
+    }
+
+    // "metal" means the GPU shares system memory, so there is no separate VRAM.
+    static const char * device_kind() {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+            const char * name = ggml_backend_dev_name(dev);
+            if (name && (std::strstr(name, "Metal") || std::strstr(name, "MTL"))) return "metal";
+            return type == GGML_BACKEND_DEVICE_TYPE_IGPU ? "unified" : "gpu";
+        }
+        return "cpu";
     }
 
     static bool eval(ggml_tensor * tensor, bool ask, void * user_data) {
@@ -79,6 +164,7 @@ public:
         result.rows = rows;
         result.cols = cols;
         result.seq = seq;
+        result.device = device;
         const size_t n = counts.size();
         std::vector<uint8_t> bits((n + 7) / 8, 0);
         if (since == 0) {
@@ -100,11 +186,13 @@ public:
         result.latest.reserve(bits.size() * 2);
         for (uint8_t byte : bits) append_hex(result.latest, byte);
         result.map.reserve(n * 2);
-        for (uint32_t count : counts) {
+        for (size_t index = 0; index < n; ++index) {
+            uint32_t count = counts[index];
             unsigned heat = 0;
             while (count && heat < 63) { ++heat; count >>= 1; }
-            // Tier 3 means unknown: llama.cpp does not report expert residency.
-            append_hex(result.map, uint8_t(0xc0u | heat));
+            const uint8_t tier = cols > 0 && (index / size_t(cols)) < tiers.size()
+                ? tiers[index / size_t(cols)] : 3;
+            append_hex(result.map, uint8_t((tier << 6) | heat));
         }
         return result;
     }
@@ -149,7 +237,9 @@ private:
     int rows = 0;
     int cols = 0;
     uint64_t seq = 0;
+    const char * device = "cpu";
     std::vector<uint32_t> counts;
+    std::vector<uint8_t> tiers;
     std::vector<std::vector<uint32_t>> latest_by_layer;
     std::deque<std::pair<uint64_t, std::vector<uint32_t>>> events;
 };
