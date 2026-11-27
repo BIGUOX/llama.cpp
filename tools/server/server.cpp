@@ -182,6 +182,10 @@ static server_http_context::handler_t g_experts_handler =
         res->data = "{\"rows\":" + std::to_string(data.rows) +
                     ",\"cols\":" + std::to_string(data.cols) +
                     ",\"device\":\"" + data.device + "\"" +
+                    ",\"lookups\":[" + std::to_string(data.lookups[0]) + "," +
+                    std::to_string(data.lookups[1]) + "," +
+                    std::to_string(data.lookups[2]) + "," +
+                    std::to_string(data.lookups[3]) + "]" +
                     ",\"map\":\"" + data.map +
                     "\",\"hits\":\"" + data.hits +
                     "\",\"latest\":\"" + data.latest +

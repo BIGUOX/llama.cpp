@@ -9,6 +9,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,8 @@ public:
         int cols = 0;
         uint64_t seq = 0;
         const char * device = "cpu";
+        // Lookups served by each tier over the events still buffered.
+        uint64_t lookups[4] = { 0, 0, 0, 0 };
         std::string map;
         std::string hits;
         std::string latest;
@@ -69,8 +72,16 @@ public:
         // A layer's experts share one fused tensor, so residency is known per
         // layer; every expert of the layer takes that layer's tier.
         tiers.assign(size_t(rows), 3);
-        for (int layer = 0; layer < rows; ++layer) tiers[size_t(layer)] = layer_tier(model, layer);
+        expert_tensors.assign(size_t(rows), nullptr);
+        for (int layer = 0; layer < rows; ++layer) {
+            tiers[size_t(layer)] = layer_tier(model, layer);
+            if (size_t(layer) >= model->layers.size()) continue;
+            const llama_layer & l = model->layers[size_t(layer)];
+            expert_tensors[size_t(layer)] = l.ffn_gate_exps ? l.ffn_gate_exps
+                : l.ffn_up_exps ? l.ffn_up_exps : l.ffn_down_exps;
+        }
         device = device_kind();
+        tier_events.clear();
         if (std::getenv("BS_EXPERTS_DEBUG")) {
             for (int layer = 0; layer < rows; ++layer) {
                 const llama_layer & l = model->layers[size_t(layer)];
@@ -99,12 +110,14 @@ public:
         const char * name = ggml_backend_buffer_name(tensor->buffer);
         const bool cpu_named = name && std::strncmp(name, "CPU", 3) == 0;
         if (!cpu_named && !ggml_backend_buffer_is_host(tensor->buffer)) return 2;
-        return host_tier(tensor);
+        return host_tier(tensor, name);
     }
 
     // A host buffer is either an allocation or a window into the mmap'd file.
-    // mincore() separates the pages already in RAM from those still on disk.
-    static uint8_t host_tier(const ggml_tensor * tensor) {
+    // Only the mapped case can say anything about disk; mincore() is unreliable
+    // for the heap, where it reports untouched pages as not resident.
+    static uint8_t host_tier(const ggml_tensor * tensor, const char * buffer_name) {
+        if (!buffer_name || !std::strstr(buffer_name, "Mapped")) return 1;
 #if defined(__unix__) || defined(__APPLE__)
         if (!tensor->data) return 1;
         const size_t page = size_t(sysconf(_SC_PAGESIZE));
@@ -194,6 +207,9 @@ public:
                 ? tiers[index / size_t(cols)] : 3;
             append_hex(result.map, uint8_t((tier << 6) | heat));
         }
+        for (const auto & event : tier_events) {
+            for (int tier = 0; tier < 4; ++tier) result.lookups[tier] += event[size_t(tier)];
+        }
         return result;
     }
 
@@ -210,8 +226,23 @@ private:
         std::vector<uint8_t> data(bytes);
         ggml_backend_tensor_get(tensor, data.data(), 0, bytes);
 
+        // A mapped host tensor moves from disk to RAM the first time the layer
+        // runs, so sample it again while the layer is in use.
+        const ggml_tensor * weight = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(mu);
+            if (size_t(layer) < expert_tensors.size()) weight = expert_tensors[size_t(layer)];
+        }
+        uint8_t sampled = 255;
+        if (weight && weight->buffer) {
+            const char * name = ggml_backend_buffer_name(weight->buffer);
+            if (name && std::strncmp(name, "CPU", 3) == 0 && std::strstr(name, "Mapped"))
+                sampled = host_tier(weight, name);
+        }
+
         std::lock_guard<std::mutex> lock(mu);
         if (layer >= rows || cols <= 0) return;
+        if (sampled != 255 && size_t(layer) < tiers.size()) tiers[size_t(layer)] = sampled;
         std::vector<uint32_t> selected;
         std::vector<uint32_t> last_token;
         for (int64_t row = 0; row < tensor->ne[1]; ++row) {
@@ -228,9 +259,16 @@ private:
             }
         }
         if (selected.empty()) return;
+        std::array<uint32_t, 4> by_tier{};
+        for (uint32_t index : selected) {
+            const size_t cell = size_t(index) / size_t(cols);
+            const uint8_t tier = cell < tiers.size() ? tiers[cell] : 3;
+            ++by_tier[tier < 4 ? tier : 3];
+        }
         latest_by_layer[size_t(layer)] = std::move(last_token);
         events.emplace_back(++seq, std::move(selected));
-        if (events.size() > 4096) events.pop_front();
+        tier_events.push_back(by_tier);
+        if (events.size() > 4096) { events.pop_front(); tier_events.pop_front(); }
     }
 
     std::mutex mu;
@@ -240,6 +278,8 @@ private:
     const char * device = "cpu";
     std::vector<uint32_t> counts;
     std::vector<uint8_t> tiers;
+    std::vector<const ggml_tensor *> expert_tensors;
     std::vector<std::vector<uint32_t>> latest_by_layer;
     std::deque<std::pair<uint64_t, std::vector<uint32_t>>> events;
+    std::deque<std::array<uint32_t, 4>> tier_events;
 };
