@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
+#include "server-experts.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -169,11 +170,29 @@ static bool server_prepare_params(common_params & params, server_role_type role_
     return true;
 }
 
+// MoE expert telemetry. The router replaces this with its proxy handler so that
+// `/experts?model=...` reaches the owning instance; instances read locally.
+static server_http_context::handler_t g_experts_handler =
+    [](const server_http_req & req) -> server_http_res_ptr {
+        uint64_t since = 0;
+        try { since = std::stoull(req.get_param("since", "0")); } catch (...) {}
+        const auto data = server_expert_telemetry::instance().read(since);
+        auto res = std::make_unique<server_http_res>();
+        res->data = "{\"rows\":" + std::to_string(data.rows) +
+                    ",\"cols\":" + std::to_string(data.cols) +
+                    ",\"map\":\"" + data.map +
+                    "\",\"hits\":\"" + data.hits +
+                    "\",\"latest\":\"" + data.latest +
+                    "\",\"seq\":" + std::to_string(data.seq) + "}";
+        return res;
+    };
+
 // the API of every server; a router points the handlers in routes at its proxies before calling this
 static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+    ctx_http.get ("/experts",                  ex_wrapper(g_experts_handler));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -521,6 +540,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     // proxy handlers
     // note: routes.get_health stays the same
     routes.get_metrics                 = models_routes->proxy_get;
+    g_experts_handler                  = models_routes->proxy_get;
     routes.post_props                  = models_routes->proxy_post;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;
@@ -695,6 +715,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
         });
     }
 
+    params.cb_eval           = server_expert_telemetry::eval;
+    params.cb_eval_user_data = &server_expert_telemetry::instance();
     if (!ctx_server.load_model(params)) {
         clean_up();
         ctx_http.join();
@@ -703,6 +725,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     routes.update_meta(ctx_server);
+    server_expert_telemetry::instance().configure(llama_get_model(ctx_server.get_llama_context()));
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
