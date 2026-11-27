@@ -181,6 +181,7 @@ static server_http_context::handler_t g_experts_handler =
         auto res = std::make_unique<server_http_res>();
         res->data = "{\"rows\":" + std::to_string(data.rows) +
                     ",\"cols\":" + std::to_string(data.cols) +
+                    ",\"device\":\"" + data.device + "\"" +
                     ",\"map\":\"" + data.map +
                     "\",\"hits\":\"" + data.hits +
                     "\",\"latest\":\"" + data.latest +
