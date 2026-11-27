@@ -186,6 +186,9 @@ static server_http_context::handler_t g_experts_handler =
                     std::to_string(data.lookups[1]) + "," +
                     std::to_string(data.lookups[2]) + "," +
                     std::to_string(data.lookups[3]) + "]" +
+                    ",\"device_lookups\":[" + std::to_string(data.device_lookups[0]) + "," +
+                    std::to_string(data.device_lookups[1]) + "]" +
+                    ",\"devs\":\"" + data.devs + "\"" +
                     ",\"map\":\"" + data.map +
                     "\",\"hits\":\"" + data.hits +
                     "\",\"latest\":\"" + data.latest +
