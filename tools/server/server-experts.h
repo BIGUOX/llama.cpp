@@ -37,6 +37,10 @@ public:
         const char * device = "cpu";
         // Lookups served by each tier over the events still buffered.
         uint64_t lookups[4] = { 0, 0, 0, 0 };
+        // Lookups served by the first GPU and by any other GPU.
+        uint64_t device_lookups[2] = { 0, 0 };
+        // One byte per cell: GPU index, 0xfe for host memory, 0xff for unknown.
+        std::string devs;
         std::string map;
         std::string hits;
         std::string latest;
@@ -72,16 +76,21 @@ public:
         // A layer's experts share one fused tensor, so residency is known per
         // layer; every expert of the layer takes that layer's tier.
         tiers.assign(size_t(rows), 3);
+        layer_devs.assign(size_t(rows), -1);
         expert_tensors.assign(size_t(rows), nullptr);
         for (int layer = 0; layer < rows; ++layer) {
             tiers[size_t(layer)] = layer_tier(model, layer);
             if (size_t(layer) >= model->layers.size()) continue;
             const llama_layer & l = model->layers[size_t(layer)];
-            expert_tensors[size_t(layer)] = l.ffn_gate_exps ? l.ffn_gate_exps
+            const ggml_tensor * tensor = l.ffn_gate_exps ? l.ffn_gate_exps
                 : l.ffn_up_exps ? l.ffn_up_exps : l.ffn_down_exps;
+            expert_tensors[size_t(layer)] = tensor;
+            if (tensor && tensor->buffer)
+                layer_devs[size_t(layer)] = buffer_device(ggml_backend_buffer_name(tensor->buffer));
         }
         device = device_kind();
         tier_events.clear();
+        dev_events.clear();
         if (std::getenv("BS_EXPERTS_DEBUG")) {
             for (int layer = 0; layer < rows; ++layer) {
                 const llama_layer & l = model->layers[size_t(layer)];
@@ -142,6 +151,22 @@ public:
 #endif
     }
 
+    // "CUDA1" / "MTL0_Mapped" -> device index; host buffers -> -1.
+    static int buffer_device(const char * name) {
+        if (!name) return -1;
+        static const char * const prefixes[] = { "CUDA", "MTL", "Vulkan", "SYCL", "ROCm" };
+        for (const char * prefix : prefixes) {
+            const size_t len = std::strlen(prefix);
+            if (std::strncmp(name, prefix, len) != 0) continue;
+            const char * digits = name + len;
+            char * end = nullptr;
+            const long index = std::strtol(digits, &end, 10);
+            if (end == digits || index < 0 || index > 15) return -1;
+            return int(index);
+        }
+        return -1;
+    }
+
     // "metal" means the GPU shares system memory, so there is no separate VRAM.
     static const char * device_kind() {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -199,16 +224,23 @@ public:
         result.latest.reserve(bits.size() * 2);
         for (uint8_t byte : bits) append_hex(result.latest, byte);
         result.map.reserve(n * 2);
+        result.devs.reserve(n * 2);
         for (size_t index = 0; index < n; ++index) {
             uint32_t count = counts[index];
             unsigned heat = 0;
             while (count && heat < 63) { ++heat; count >>= 1; }
-            const uint8_t tier = cols > 0 && (index / size_t(cols)) < tiers.size()
-                ? tiers[index / size_t(cols)] : 3;
+            const size_t cell = cols > 0 ? index / size_t(cols) : 0;
+            const uint8_t tier = cell < tiers.size() ? tiers[cell] : 3;
             append_hex(result.map, uint8_t((tier << 6) | heat));
+            const int dev = cell < layer_devs.size() ? layer_devs[cell] : -1;
+            append_hex(result.devs, dev >= 0 ? uint8_t(dev) : uint8_t(tier == 3 ? 0xff : 0xfe));
         }
         for (const auto & event : tier_events) {
             for (int tier = 0; tier < 4; ++tier) result.lookups[tier] += event[size_t(tier)];
+        }
+        for (const auto & event : dev_events) {
+            result.device_lookups[0] += event[0];
+            result.device_lookups[1] += event[1];
         }
         return result;
     }
@@ -266,9 +298,17 @@ private:
             ++by_tier[tier < 4 ? tier : 3];
         }
         latest_by_layer[size_t(layer)] = std::move(last_token);
+        const int dev = size_t(layer) < layer_devs.size() ? layer_devs[size_t(layer)] : -1;
+        std::array<uint32_t, 2> by_dev{};
+        if (dev >= 0) by_dev[dev == 0 ? 0 : 1] = uint32_t(selected.size());
         events.emplace_back(++seq, std::move(selected));
         tier_events.push_back(by_tier);
-        if (events.size() > 4096) { events.pop_front(); tier_events.pop_front(); }
+        dev_events.push_back(by_dev);
+        if (events.size() > 4096) {
+            events.pop_front();
+            tier_events.pop_front();
+            dev_events.pop_front();
+        }
     }
 
     std::mutex mu;
@@ -278,8 +318,10 @@ private:
     const char * device = "cpu";
     std::vector<uint32_t> counts;
     std::vector<uint8_t> tiers;
+    std::vector<int> layer_devs;
     std::vector<const ggml_tensor *> expert_tensors;
     std::vector<std::vector<uint32_t>> latest_by_layer;
     std::deque<std::pair<uint64_t, std::vector<uint32_t>>> events;
     std::deque<std::array<uint32_t, 4>> tier_events;
+    std::deque<std::array<uint32_t, 2>> dev_events;
 };
