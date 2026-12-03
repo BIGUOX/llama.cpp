@@ -6,7 +6,7 @@
 // Residency is only visible through the model's tensor buffers, which llama.h
 // does not expose. server.cpp links against the libllama built from this same
 // source tree (the build scripts pin the commit), so the layout matches.
-#include "llama-model.h"
+#include "../../src/llama-model.h"
 
 #include <algorithm>
 #include <array>
