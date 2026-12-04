@@ -1,0 +1,67 @@
+name: Upload release to Artifactory
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish, e.g. v1.0.2"
+        required: true
+        type: string
+      base_url:
+        description: "Artifactory release path prefix"
+        required: false
+        default: "https://repo.boclaw.cn/artifactory/InferenceEngine/llama.cpp/releases"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ inputs.version }}" --repo "$GITHUB_REPOSITORY" --dir dist --clobber
+
+      - name: Verify sha256 against release digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/${{ inputs.version }}" \
+            --jq '.assets[] | select(.digest != null) | "\(.digest | sub("^sha256:"; ""))  \(.name)"' > dist/sums.txt
+          test -s dist/sums.txt
+          (cd dist && sha256sum -c sums.txt)
+
+      - name: Upload to Artifactory
+        env:
+          AF_USER: ${{ secrets.ARTIFACTORY_USER }}
+          AF_PASS: ${{ secrets.ARTIFACTORY_PASS }}
+          BASE: ${{ inputs.base_url }}/${{ inputs.version }}
+        run: |
+          set -uo pipefail
+          fail=0
+          for f in dist/*; do
+            n=$(basename "$f")
+            [ "$n" = "sums.txt" ] && continue
+            want=$(sha256sum "$f" | cut -d' ' -f1)
+            ok=0
+            for attempt in 1 2 3; do
+              curl -sS -X DELETE -u "$AF_USER:$AF_PASS" -o /dev/null "$BASE/$n" || true
+              resp=$(curl -sS -T "$f" -u "$AF_USER:$AF_PASS" "$BASE/$n" || true)
+              got=$(printf '%s' "$resp" | jq -r '.originalChecksums.sha256 // empty' 2>/dev/null)
+              if [ "$got" = "$want" ]; then
+                echo "OK   $n"
+                ok=1
+                break
+              fi
+              echo "retry $attempt $n (got=${got:-none})"
+              sleep 5
+            done
+            [ "$ok" -eq 1 ] || { echo "FAIL $n"; fail=1; }
+          done
+          exit $fail
